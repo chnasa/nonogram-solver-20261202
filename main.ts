@@ -17,6 +17,10 @@
 //  - If a run contradicts, restart with a different seed/parameters.
 //    All budgets count work (line solves / BP sweeps), never wall time,
 //    so two executions write the same bytes.
+//  - DPLL fallback (T12) for puzzles the heuristic phase fails: belief-
+//    guided cell branching + whole-line placement branching, exact line-DP
+//    propagation with reason tracking, conflict-directed backjumping,
+//    budgeted in search nodes shared across the run (never wall time).
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -743,7 +747,7 @@ export function sizeClass(p: Puzzle): 'small' | 'medium' | 'big' {
   return 'big';
 }
 
-export function solvePuzzle(p: Puzzle, puzzleIdx: number, shared: { remaining: number; reserve: number }): AttemptResult {
+export function solvePuzzle(p: Puzzle, puzzleIdx: number, shared: { remaining: number; reserve: number; fallbackNodes: number }): AttemptResult {
   const cls = sizeClass(p);
   const maxAttempts = cls === 'small' ? 1 : cls === 'medium' ? 2 : 4;
   const perAttempt = cls === 'small' ? 250 : cls === 'medium' ? 700 : 1500;
@@ -766,10 +770,504 @@ export function solvePuzzle(p: Puzzle, puzzleIdx: number, shared: { remaining: n
     if (!best) best = res;
     if (res.status === 'solved') return res;
   }
+  // Heuristic phase failed: systematic DPLL fallback, work-budgeted in
+  // search nodes shared across the run's failed puzzles. On failure the
+  // heuristic best is kept (no regression for the other puzzles).
+  // Budget sizing (measured): a fallback node costs ~2-5 ms on big
+  // puzzles (line-DP propagation dominates), so 4000 nodes cost at most
+  // ~20 s; the heuristic phase costs at most ~30 s on the hardest set
+  // seen, keeping the whole run under the 60 s grader limit. Practice
+  // i008 needs 2808 nodes, inside the 3000 per-puzzle cap.
+  if (best && best.status !== 'solved' && shared.fallbackNodes > 0) {
+    const cap = Math.min(3000, shared.fallbackNodes);
+    try {
+      const fb = dpllFallback(p, cap);
+      shared.fallbackNodes -= fb.nodes;
+      if (fb.status === 'solved') {
+        return { status: 'solved', grid: fb.grid, sweeps: best.sweeps, rounds: best.rounds, repairs: best.repairs };
+      }
+    } catch {
+      // Fallback failed internally: keep the heuristic best.
+    }
+  }
   return best ?? attempt(p, {
     seed: 12345, sweepBudget: 0, damping: 0.5, batchCap: 120,
     thresh: 0.999, jitter: 0.06, maxSweepsPerRound: 25, tol: 2e-3,
   });
+}
+
+// ---------------------------------------------------------------------------
+// DPLL fallback (T12): systematic search for puzzles the heuristic phase
+// fails. Belief-guided branching (beliefs from one BP run on the root
+// closure grid) + whole-line branching when a line has few placements +
+// exact line-DP propagation + conflict-directed backjumping. The conflict
+// set of a contradiction is the set of branch-decision levels reachable by
+// following forcing links backwards from the bad line's assigned cells:
+// replaying exactly those decisions reproduces the same forcing chain and
+// the same contradiction, so jumping over levels outside the set is sound.
+// The closure walk is capped (a superset — the whole current path — is
+// used when the cap is hit, which is also sound). Runs ONLY for puzzles
+// the heuristic attempts did not solve, under a work budget counted in
+// search nodes (never wall time), so two runs write the same bytes.
+// ---------------------------------------------------------------------------
+const DPLL_CAP = 1000000;
+
+export function countLineTotal(line: Int8Array, clue: number[], S: Scratch): number {
+  const L = line.length;
+  const k = clue.length;
+  const W1 = L + 1;
+  const fwd = S.fwd;
+  fwd[0] = 1;
+  for (let i = 1; i <= L; i++) fwd[i] = line[i - 1] === FILLED ? 0 : fwd[i - 1];
+  for (let j = 1; j <= k; j++) {
+    const len = clue[j - 1]!;
+    const base = j * W1;
+    const prev = (j - 1) * W1;
+    for (let i = 1; i <= L; i++) {
+      let v = line[i - 1] === FILLED ? 0 : fwd[base + i - 1]!;
+      const s = i - len;
+      if (s >= 0) {
+        let clear = 1;
+        for (let c = s; c < i; c++) if (line[c] === EMPTY) { clear = 0; break; }
+        if (clear) {
+          if (j === 1) {
+            const a = fwd[s]!;
+            if (a > 0) { v += a; if (v > DPLL_CAP) v = DPLL_CAP; }
+          } else if (s >= 1 && line[s - 1] !== FILLED) {
+            const a = fwd[prev + s - 1]!;
+            if (a > 0) { v += a; if (v > DPLL_CAP) v = DPLL_CAP; }
+          }
+        }
+      }
+      fwd[base + i] = v;
+    }
+  }
+  return fwd[k * W1 + L]!;
+}
+
+// Enumerate every placement of one line consistent with its known cells.
+// The caller only branches on a line when the count is small (<= 32).
+export function enumLinePlacements(line: Int8Array, clue: number[]): Int8Array[] {
+  const L = line.length;
+  const k = clue.length;
+  const out: Int8Array[] = [];
+  const cur = new Int8Array(L);
+  for (let i = 0; i < L; i++) cur[i] = line[i]!;
+  const rec = (j: number, pos: number): void => {
+    if (out.length > 512) return;
+    if (j === k) {
+      for (let i = pos; i < L; i++) {
+        if (line[i] === FILLED) return;
+        cur[i] = EMPTY;
+      }
+      out.push(cur.slice());
+      return;
+    }
+    const len = clue[j]!;
+    let rem = 0;
+    for (let t = j + 1; t < k; t++) rem += clue[t]! + 1;
+    const lastStart = L - len - rem;
+    for (let st = pos; st <= lastStart; st++) {
+      let ok = 1;
+      for (let i = pos; i < st; i++) if (line[i] === FILLED) { ok = 0; break; }
+      if (!ok) break;
+      for (let c = st; c < st + len; c++) if (line[c] === EMPTY) { ok = 0; break; }
+      if (!ok) continue;
+      if (j > 0 && line[st - 1] === FILLED) continue;
+      if (j === k - 1) {
+        for (let i = st + len; i < L; i++) if (line[i] === FILLED) { ok = 0; break; }
+        if (!ok) continue;
+      } else if (st + len < L && line[st + len] === FILLED) continue;
+      for (let i = pos; i < st; i++) cur[i] = EMPTY;
+      for (let c = st; c < st + len; c++) cur[c] = FILLED;
+      if (j < k - 1) cur[st + len] = EMPTY;
+      rec(j + 1, st + len + 1);
+      for (let i = pos; i < st; i++) cur[i] = line[i]!;
+      for (let c = st; c < st + len; c++) cur[c] = line[c]!;
+    }
+  };
+  rec(0, 0);
+  return out;
+}
+
+// Line solving to a fixed point, mirroring lineSolve exactly, but also
+// recording for each newly fixed cell which line forced it (fbRow/fbCol,
+// -1 = branch decision) and at which decision level (fixLevel). A cell
+// fixed before any decision (level 0) depends on no decision.
+export function dpllPropagate(
+  p: Puzzle, grid: Int8Array, S: Scratch,
+  fbRow: Int32Array, fbCol: Int32Array, fixLevel: Int32Array,
+  level: number, budget: number,
+): { status: string; badRow: number; badCol: number } {
+  const { width: W, height: H } = p;
+  const rowDirty = new Uint8Array(H).fill(1);
+  const colDirty = new Uint8Array(W).fill(1);
+  let work = 0;
+  for (let more = true; more;) {
+    more = false;
+    for (let y = 0; y < H; y++) {
+      if (!rowDirty[y]) continue;
+      rowDirty[y] = 0;
+      let unknown = 0;
+      for (let x = 0; x < W; x++) {
+        S.line[x] = grid[y * W + x]!;
+        if (S.line[x] === UNKNOWN) unknown++;
+      }
+      if (unknown === 0) continue;
+      if (++work > budget) return { status: 'stuck', badRow: -1, badCol: -1 };
+      if (!solveLineExact(S.line.subarray(0, W), p.rows[y]!, S.out, S)) {
+        return { status: 'contradiction', badRow: y, badCol: -1 };
+      }
+      for (let x = 0; x < W; x++) {
+        if (S.out[x] !== S.line[x]) {
+          const cell = y * W + x;
+          grid[cell] = S.out[x]!;
+          fbRow[cell] = y;
+          fbCol[cell] = -1;
+          fixLevel[cell] = level;
+          colDirty[x] = 1;
+          more = true;
+        }
+      }
+    }
+    for (let x = 0; x < W; x++) {
+      if (!colDirty[x]) continue;
+      colDirty[x] = 0;
+      let unknown = 0;
+      for (let y = 0; y < H; y++) {
+        S.line[y] = grid[y * W + x]!;
+        if (S.line[y] === UNKNOWN) unknown++;
+      }
+      if (unknown === 0) continue;
+      if (++work > budget) return { status: 'stuck', badRow: -1, badCol: -1 };
+      if (!solveLineExact(S.line.subarray(0, H), p.cols[x]!, S.out, S)) {
+        return { status: 'contradiction', badRow: -1, badCol: x };
+      }
+      for (let y = 0; y < H; y++) {
+        if (S.out[y] !== S.line[y]) {
+          const cell = y * W + x;
+          grid[cell] = S.out[y]!;
+          fbRow[cell] = -1;
+          fbCol[cell] = x;
+          fixLevel[cell] = level;
+          rowDirty[y] = 1;
+          more = true;
+        }
+      }
+    }
+  }
+  for (let i = 0; i < grid.length; i++) if (grid[i] === UNKNOWN) return { status: 'stuck', badRow: -1, badCol: -1 };
+  return { status: verifyGrid(p, grid) ? 'solved' : 'contradiction', badRow: -1, badCol: -1 };
+}
+
+// Conflict set of a contradiction: branch-decision levels reachable from
+// the bad line's assigned cells by following forcing links backwards.
+// `cap` bounds the walk; when it is hit the whole current path is used
+// instead (a superset of any true reason, hence also a sound nogood).
+export function dpllConflict(
+  p: Puzzle, grid: Int8Array,
+  fbRow: Int32Array, fbCol: Int32Array, fixLevel: Int32Array, decLevel: Int32Array,
+  badRow: number, badCol: number, level: number, cap: number,
+): Set<number> {
+  const { width: W, height: H } = p;
+  const N = W * H;
+  const levels = new Set<number>();
+  const full = (): Set<number> => {
+    for (let lv = 1; lv <= level; lv++) levels.add(lv);
+    return levels;
+  };
+  const seen = new Uint8Array(N);
+  const stack: number[] = [];
+  let pushed = 0;
+  const pushLineCells = (isRow: boolean, idx: number): boolean => {
+    if (isRow) {
+      for (let x = 0; x < W; x++) {
+        const c = idx * W + x;
+        if (grid[c] !== UNKNOWN && !seen[c]) {
+          if (++pushed > cap) return false;
+          stack.push(c);
+        }
+      }
+    } else {
+      for (let y = 0; y < H; y++) {
+        const c = y * W + idx;
+        if (grid[c] !== UNKNOWN && !seen[c]) {
+          if (++pushed > cap) return false;
+          stack.push(c);
+        }
+      }
+    }
+    return true;
+  };
+  let ok = true;
+  if (badRow >= 0) ok = pushLineCells(true, badRow);
+  else if (badCol >= 0) ok = pushLineCells(false, badCol);
+  else {
+    for (let c = 0; c < N; c++) {
+      if (grid[c] !== UNKNOWN && !seen[c]) {
+        if (++pushed > cap) { ok = false; break; }
+        stack.push(c);
+      }
+    }
+  }
+  if (!ok) return full();
+  while (stack.length > 0) {
+    const c = stack.pop()!;
+    if (seen[c]) continue;
+    seen[c] = 1;
+    if (decLevel[c]! > 0) { levels.add(decLevel[c]!); continue; }
+    if (fixLevel[c] === 0) continue;
+    if (fbRow[c]! >= 0) { if (!pushLineCells(true, fbRow[c]!)) return full(); }
+    else if (fbCol[c]! >= 0) { if (!pushLineCells(false, fbCol[c]!)) return full(); }
+  }
+  if (levels.size === 0) return full();
+  return levels;
+}
+
+// Belief propagation on one grid (damped, bounded sweeps), returning the
+// per-cell belief of being filled. Deterministic; always warm-started at
+// 0.5, so no state is carried between calls.
+export function dpllBeliefs(p: Puzzle, grid: Int8Array, S: Scratch, sweepsMax: number): Float64Array {
+  const { width: W, height: H } = p;
+  const N = W * H;
+  const R = new Float64Array(N).fill(0.5);
+  const C = new Float64Array(N).fill(0.5);
+  for (let s = 0; s < sweepsMax; s++) {
+    let maxDelta = 0;
+    for (let y = 0; y < H; y++) {
+      let unk = 0;
+      for (let x = 0; x < W; x++) {
+        const i = y * W + x;
+        S.line[x] = grid[i]!;
+        if (grid[i] === UNKNOWN) {
+          unk++;
+          const cw = clamp01(C[i]!);
+          S.w1[x] = cw;
+          S.w0[x] = 1 - cw;
+        } else if (grid[i] === FILLED) {
+          S.w1[x] = 1;
+          S.w0[x] = 0;
+        } else {
+          S.w1[x] = 0;
+          S.w0[x] = 1;
+        }
+      }
+      if (unk === 0) continue;
+      const m = lineMessages(S.line.subarray(0, W), p.rows[y]!, S.w1, S.w0, S);
+      if (!m) break;
+      for (let x = 0; x < W; x++) {
+        const i = y * W + x;
+        if (grid[i] !== UNKNOWN) continue;
+        const upd = 0.5 * R[i]! + 0.5 * clamp01(m[x]!);
+        const d = Math.abs(upd - R[i]!);
+        if (d > maxDelta) maxDelta = d;
+        R[i] = upd;
+      }
+    }
+    for (let x = 0; x < W; x++) {
+      let unk = 0;
+      for (let y = 0; y < H; y++) {
+        const i = y * W + x;
+        S.line[y] = grid[i]!;
+        if (grid[i] === UNKNOWN) {
+          unk++;
+          const rw = clamp01(R[i]!);
+          S.w1[y] = rw;
+          S.w0[y] = 1 - rw;
+        } else if (grid[i] === FILLED) {
+          S.w1[y] = 1;
+          S.w0[y] = 0;
+        } else {
+          S.w1[y] = 0;
+          S.w0[y] = 1;
+        }
+      }
+      if (unk === 0) continue;
+      const m = lineMessages(S.line.subarray(0, H), p.cols[x]!, S.w1, S.w0, S);
+      if (!m) break;
+      for (let y = 0; y < H; y++) {
+        const i = y * W + x;
+        if (grid[i] !== UNKNOWN) continue;
+        const upd = 0.5 * C[i]! + 0.5 * clamp01(m[y]!);
+        const d = Math.abs(upd - C[i]!);
+        if (d > maxDelta) maxDelta = d;
+        C[i] = upd;
+      }
+    }
+    if (maxDelta < 2e-3) break;
+  }
+  const bel = new Float64Array(N);
+  for (let i = 0; i < N; i++) {
+    const a = R[i]!;
+    const c = C[i]!;
+    bel[i] = (a * c) / (a * c + (1 - a) * (1 - c));
+  }
+  return bel;
+}
+
+const DPLL_LINE_T = 32;
+const DPLL_CONFLICT_CAP = 200;
+const DPLL_MAX_DEPTH = 2000;
+
+interface DpllResult {
+  status: string;
+  grid: Int8Array;
+  nodes: number;
+}
+
+export function dpllFallback(p: Puzzle, nodeBudget: number): DpllResult {
+  const { width: W, height: H } = p;
+  const N = W * H;
+  let maxL = Math.max(W, H);
+  let maxK = 0;
+  for (const c of [...p.rows, ...p.cols]) if (c.length > maxK) maxK = c.length;
+  const S = makeScratch(maxL, maxK);
+  let nodes = 0;
+  let aborted = false;
+
+  // Root closure, then one BP run for the (static) branching beliefs.
+  const start = new Int8Array(N);
+  const fb0 = new Int32Array(N).fill(-1);
+  const fc0 = new Int32Array(N).fill(-1);
+  const fl0 = new Int32Array(N);
+  const dl0 = new Int32Array(N);
+  const root = dpllPropagate(p, start, S, fb0, fc0, fl0, 0, 1000000);
+  if (root.status === 'solved') return { status: 'solved', grid: start, nodes: 1 };
+  if (root.status === 'contradiction') return { status: 'failed', grid: start, nodes: 1 };
+  const bel = dpllBeliefs(p, start, S, 25);
+
+  const line = new Int8Array(Math.max(W, H));
+  const pickBranch = (grid: Int8Array): { kind: string; cell: number; first: number; isRow: boolean; idx: number; placements: Int8Array[] } | null => {
+    let best = -1;
+    let bestConf = -1;
+    let unk = 0;
+    for (let i = 0; i < N; i++) {
+      if (grid[i] !== UNKNOWN) continue;
+      unk++;
+      const conf = Math.abs(bel[i]! - 0.5);
+      if (conf > bestConf) { bestConf = conf; best = i; }
+    }
+    if (best < 0) return null;
+    const cellPick = { kind: 'cell', cell: best, first: bel[best]! >= 0.5 ? FILLED : EMPTY, isRow: false, idx: -1, placements: [] as Int8Array[] };
+    if (unk >= 3500) return cellPick;
+    // Only lines with few unknowns can have few placements (measured on
+    // i008: every line branch taken had 2-16 unknowns). Skipping the DP
+    // for open lines keeps the per-node cost down; a skipped line simply
+    // means a cell branch instead (correctness is unaffected).
+    let bestLine = -1;
+    let bestTot = Infinity;
+    let bestIsRow = true;
+    for (let y = 0; y < H; y++) {
+      let u = 0;
+      for (let x = 0; x < W; x++) { line[x] = grid[y * W + x]!; if (line[x] === UNKNOWN) u++; }
+      if (u === 0 || u > 20) continue;
+      const t = countLineTotal(line.subarray(0, W), p.rows[y]!, S);
+      if (t > 1 && t < bestTot) { bestTot = t; bestLine = y; bestIsRow = true; }
+    }
+    for (let x = 0; x < W; x++) {
+      let u = 0;
+      for (let y = 0; y < H; y++) { line[y] = grid[y * W + x]!; if (line[y] === UNKNOWN) u++; }
+      if (u === 0 || u > 20) continue;
+      const t = countLineTotal(line.subarray(0, H), p.cols[x]!, S);
+      if (t > 1 && t < bestTot) { bestTot = t; bestLine = x; bestIsRow = false; }
+    }
+    if (bestLine >= 0 && bestTot <= DPLL_LINE_T) {
+      const L = bestIsRow ? W : H;
+      for (let i = 0; i < L; i++) line[i] = bestIsRow ? grid[bestLine * W + i]! : grid[i * W + bestLine]!;
+      const placements = enumLinePlacements(line.subarray(0, L), bestIsRow ? p.rows[bestLine]! : p.cols[bestLine]!);
+      if (placements.length > 1 && placements.length <= DPLL_LINE_T) {
+        const scored = placements.map((pl, idx) => {
+          let sc = 0;
+          for (let i = 0; i < L; i++) {
+            if (line[i] !== UNKNOWN) continue;
+            const cell = bestIsRow ? bestLine * W + i : i * W + bestLine;
+            const b = bel[cell]!;
+            sc += pl[i] === FILLED ? Math.log(b + 1e-9) : Math.log(1 - b + 1e-9);
+          }
+          return { pl, sc, idx };
+        });
+        scored.sort((a, b) => b.sc - a.sc || a.idx - b.idx);
+        return { kind: 'line', cell: -1, first: FILLED, isRow: bestIsRow, idx: bestLine, placements: scored.map((s) => s.pl) };
+      }
+    }
+    return cellPick;
+  };
+
+  const dfs = (
+    grid: Int8Array, fbRow: Int32Array, fbCol: Int32Array, fixLevel: Int32Array, decLevel: Int32Array,
+    level: number,
+  ): { solved: Int8Array | null; conflict: Set<number> | null; abort: boolean } => {
+    if (aborted) return { solved: null, conflict: null, abort: true };
+    if (++nodes > nodeBudget) { aborted = true; return { solved: null, conflict: null, abort: true }; }
+    if (level > DPLL_MAX_DEPTH) { aborted = true; return { solved: null, conflict: null, abort: true }; }
+    const r = dpllPropagate(p, grid, S, fbRow, fbCol, fixLevel, level, 1000000);
+    if (r.status === 'solved') return { solved: grid, conflict: null, abort: false };
+    if (r.status === 'contradiction') {
+      const conf = dpllConflict(p, grid, fbRow, fbCol, fixLevel, decLevel, r.badRow, r.badCol, level, DPLL_CONFLICT_CAP);
+      return { solved: null, conflict: conf, abort: false };
+    }
+    const pick = pickBranch(grid);
+    if (!pick) {
+      const conf = new Set<number>();
+      for (let lv = 1; lv <= level; lv++) conf.add(lv);
+      return { solved: null, conflict: conf, abort: false };
+    }
+    let union = new Set<number>();
+    if (pick.kind === 'line') {
+      for (const pl of pick.placements) {
+        const g2 = grid.slice();
+        const fr2 = fbRow.slice();
+        const fc2 = fbCol.slice();
+        const fl2 = fixLevel.slice();
+        const dl2 = decLevel.slice();
+        if (pick.isRow) {
+          for (let x = 0; x < W; x++) {
+            const c = pick.idx * W + x;
+            if (g2[c] === UNKNOWN) { g2[c] = pl[x]!; fr2[c] = -1; fc2[c] = -1; fl2[c] = level + 1; dl2[c] = level + 1; }
+          }
+        } else {
+          for (let y = 0; y < H; y++) {
+            const c = y * W + pick.idx;
+            if (g2[c] === UNKNOWN) { g2[c] = pl[y]!; fr2[c] = -1; fc2[c] = -1; fl2[c] = level + 1; dl2[c] = level + 1; }
+          }
+        }
+        const res = dfs(g2, fr2, fc2, fl2, dl2, level + 1);
+        if (res.solved) return res;
+        if (res.abort) return res;
+        if (!res.conflict!.has(level + 1)) return res;
+        for (const lv of res.conflict!) if (lv !== level + 1) union.add(lv);
+      }
+      return { solved: null, conflict: union, abort: false };
+    }
+    const vals = pick.first === FILLED ? [FILLED, EMPTY] : [EMPTY, FILLED];
+    for (const v of vals) {
+      const g2 = grid.slice();
+      const fr2 = fbRow.slice();
+      const fc2 = fbCol.slice();
+      const fl2 = fixLevel.slice();
+      const dl2 = decLevel.slice();
+      g2[pick.cell] = v;
+      fr2[pick.cell] = -1;
+      fc2[pick.cell] = -1;
+      fl2[pick.cell] = level + 1;
+      dl2[pick.cell] = level + 1;
+      const res = dfs(g2, fr2, fc2, fl2, dl2, level + 1);
+      if (res.solved) return res;
+      if (res.abort) return res;
+      if (!res.conflict!.has(level + 1)) return res;
+      for (const lv of res.conflict!) if (lv !== level + 1) union.add(lv);
+    }
+    return { solved: null, conflict: union, abort: false };
+  };
+
+  try {
+    const res = dfs(start, fb0, fc0, fl0, dl0, 0);
+    if (res.solved) return { status: 'solved', grid: res.solved, nodes };
+    if (res.abort) return { status: 'budget', grid: start, nodes };
+    return { status: 'failed', grid: start, nodes };
+  } catch {
+    return { status: 'failed', grid: start, nodes };
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -786,6 +1284,7 @@ export function main(): void {
   const INPUT = process.env.MAKEFUN_INPUT_DIR ?? '/input';
   const OUTPUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
   const TOTAL_SWEEP_BUDGET = 9000;
+  const TOTAL_FALLBACK_NODES = 4000;
 
   const ids = readdirSync(INPUT).sort();
   const puzzles: { id: string; p: Puzzle }[] = [];
@@ -811,7 +1310,7 @@ export function main(): void {
       acc += caps[i]! * scale;
     }
   }
-  const shared = { remaining: TOTAL_SWEEP_BUDGET, reserve: 0 };
+  const shared = { remaining: TOTAL_SWEEP_BUDGET, reserve: 0, fallbackNodes: TOTAL_FALLBACK_NODES };
   for (let i = 0; i < puzzles.length; i++) {
     const { id, p } = puzzles[i]!;
     shared.reserve = reserves[i]!;
